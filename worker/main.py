@@ -20,12 +20,15 @@ import logging
 import os
 import random
 import threading
+import urllib.error
+import urllib.request
 from contextlib import suppress
 
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
+API_BASE = "https://discord.com/api/v10"
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = os.environ.get("DISCORD_STATUS", "online").strip().lower()
@@ -45,6 +48,7 @@ FATAL_CLOSE_CODES = {
 
 log = logging.getLogger("presence")
 connected = threading.Event()
+settings_applied = False
 
 
 class FatalGatewayError(RuntimeError):
@@ -209,6 +213,7 @@ class Presence:
                     )
                     connected.set()
                     await self._push_presence(ws)
+                    asyncio.create_task(self._apply_account_status())
                 elif event == "RESUMED":
                     log.info("session resumed")
                     connected.set()
@@ -227,6 +232,56 @@ class Presence:
             STATUS,
             CUSTOM_STATUS if CUSTOM_STATUS else "(none)",
         )
+
+    async def _apply_account_status(self) -> None:
+        """Write the status to the account settings, not only to this session.
+
+        A logged-in client keeps its own choice (for example Do Not Disturb) and
+        can win over a gateway presence. PATCH /users/@me/settings stores the
+        status on the account, so the client picks it up. Only the status is
+        sent: the custom status and every other setting stay untouched.
+        """
+        global settings_applied
+        if settings_applied:
+            return
+        settings_applied = True
+
+        def call(method: str, body: dict | None = None):
+            data = json.dumps(body).encode() if body is not None else None
+            request = urllib.request.Request(
+                f"{API_BASE}/users/@me/settings",
+                data=data,
+                method=method,
+                headers={
+                    "Authorization": TOKEN,
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                raw = response.read()
+            return json.loads(raw) if raw else {}
+
+        try:
+            await asyncio.to_thread(call, "PATCH", {"status": STATUS})
+            log.info("account settings PATCH sent: status=%s", STATUS)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:300].decode("utf-8", "replace")
+            log.error("account settings PATCH refused: HTTP %s %s", exc.code, detail)
+            return
+        except Exception:
+            log.exception("account settings PATCH failed")
+            return
+
+        try:
+            settings = await asyncio.to_thread(call, "GET")
+            log.info(
+                "account settings read back: status=%r custom_status=%r",
+                settings.get("status"),
+                settings.get("custom_status"),
+            )
+        except Exception:
+            log.exception("account settings read back failed")
 
     def _forget_session(self) -> None:
         self.session_id = None
