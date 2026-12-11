@@ -9,7 +9,7 @@ Configuration (environment variables):
   DISCORD_TOKEN          required, the account token
   DISCORD_STATUS         online | idle | dnd | invisible   (default: online)
   DISCORD_CUSTOM_STATUS  custom status text               (default: +1)
-  DISCORD_CUSTOM_EMOJI   custom status emoji              (default: \ud83c\udf89)
+  DISCORD_CUSTOM_EMOJI   custom status emoji              (default: 🎉)
   PORT                   optional: serve a plain-text health page on this port
 """
 
@@ -36,7 +36,7 @@ API_BASE = "https://discord.com/api/v10"
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = os.environ.get("DISCORD_STATUS", "online").strip().lower()
 CUSTOM_STATUS = os.environ.get("DISCORD_CUSTOM_STATUS", "").strip() or "+1"
-CUSTOM_EMOJI = os.environ.get("DISCORD_CUSTOM_EMOJI", "").strip() or "\U0001f389"
+CUSTOM_EMOJI = os.environ.get("DISCORD_CUSTOM_EMOJI", "").strip() or "🎉"
 CUSTOM_HOURS = 24
 
 # Public write-only report channel, so the settings answer can be read back
@@ -57,7 +57,7 @@ FATAL_CLOSE_CODES = {
 
 log = logging.getLogger("presence")
 connected = threading.Event()
-last_settings_apply = 0.0
+last_settings_apply: float | None = None
 SETTINGS_REAPPLY_SECONDS = 300.0
 
 
@@ -266,7 +266,10 @@ class Presence:
         """
         global last_settings_apply
         now = time.monotonic()
-        if now - last_settings_apply < SETTINGS_REAPPLY_SECONDS:
+        if (
+            last_settings_apply is not None
+            and now - last_settings_apply < SETTINGS_REAPPLY_SECONDS
+        ):
             return
         last_settings_apply = now
         asyncio.create_task(self._apply_settings())
@@ -410,6 +413,10 @@ def main() -> None:
         raise SystemExit(1)
 
     start_healthcheck()
+    try:
+        report("daemon started")
+    except Exception:
+        log.warning("startup report failed", exc_info=True)
     try:
         asyncio.run(Presence().run_forever())
     except KeyboardInterrupt:
