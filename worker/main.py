@@ -2,14 +2,15 @@
 """
 Holds one Discord gateway session open so the account's presence stays online.
 
+The account shows Online with no custom status. The daemon clears any custom
+status it finds, and it renews that empty state while the session stays up.
+
 Automating a user account is against Discord's Terms of Service. Use at your own
 risk, and never commit or share the token: it is full access to the account.
 
 Configuration (environment variables):
   DISCORD_TOKEN          required, the account token
   DISCORD_STATUS         online | idle | dnd | invisible   (default: online)
-  DISCORD_CUSTOM_STATUS  custom status text               (default: +1)
-  DISCORD_CUSTOM_EMOJI   custom status emoji              (default: 🎉)
   PORT                   optional: serve a plain-text health page on this port
 """
 
@@ -25,7 +26,6 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import suppress
-from datetime import datetime, timedelta, timezone
 
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -35,9 +35,6 @@ API_BASE = "https://discord.com/api/v10"
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = os.environ.get("DISCORD_STATUS", "online").strip().lower()
-CUSTOM_STATUS = os.environ.get("DISCORD_CUSTOM_STATUS", "").strip() or "+1"
-CUSTOM_EMOJI = os.environ.get("DISCORD_CUSTOM_EMOJI", "").strip() or "🎉"
-CUSTOM_HOURS = 24
 
 # Public write-only report channel, so the settings answer can be read back
 # without runtime logs. It carries only the status strings, never the token.
@@ -59,7 +56,7 @@ log = logging.getLogger("presence")
 connected = threading.Event()
 last_settings_apply: float | None = None
 SETTINGS_REAPPLY_SECONDS = 300.0
-# The custom status carries a 24 h expiry, so renew it well before it runs out.
+# Re-assert the empty status now and then, so a long session cannot drift.
 REFRESH_SECONDS = 6 * 60 * 60
 
 
@@ -67,27 +64,9 @@ class FatalGatewayError(RuntimeError):
     pass
 
 
-def custom_status() -> dict:
-    expires = datetime.now(timezone.utc) + timedelta(hours=CUSTOM_HOURS)
-    return {
-        "text": CUSTOM_STATUS,
-        "emoji_name": CUSTOM_EMOJI,
-        "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-    }
-
-
 def presence_payload() -> dict:
-    activities = []
-    if CUSTOM_STATUS:
-        activities.append(
-            {
-                "name": "Custom Status",
-                "type": 4,
-                "state": CUSTOM_STATUS,
-                "emoji": {"name": CUSTOM_EMOJI},
-            }
-        )
-    return {"status": STATUS, "afk": False, "since": 0, "activities": activities}
+    """Online, with no activity of any kind (no custom status)."""
+    return {"status": STATUS, "afk": False, "since": 0, "activities": []}
 
 
 def identify_payload() -> dict:
@@ -120,6 +99,15 @@ def safe_report(summary: str) -> None:
         report(summary)
     except Exception:
         log.warning("report failed", exc_info=True)
+
+
+def read_custom(settings: dict) -> tuple[str | None, str | None]:
+    custom = settings.get("custom_status") or {}
+    if not isinstance(custom, dict):
+        return None, None
+    text = custom.get("text") or None
+    emoji = custom.get("emoji_name") or None
+    return text, emoji
 
 
 class Presence:
@@ -287,10 +275,10 @@ class Presence:
         return True
 
     async def _refresh(self, ws) -> None:
-        """Renew the note and the status while the session stays up.
+        """Renew the empty status while the session stays up.
 
-        The custom status expires after 24 h, and a long session never asks for
-        the settings again. This keeps it alive without waiting for a reconnect.
+        The renewal repeats the cleared state, so no old text can come back. A
+        long session never asks for the settings again by itself.
         """
         while True:
             await asyncio.sleep(REFRESH_SECONDS)
@@ -308,10 +296,10 @@ class Presence:
                 log.exception("settings renewal failed")
 
     def _schedule_settings(self) -> None:
-        """Apply the account settings now, and again after a long gap.
+        """Clear the account status now, and again after a long gap.
 
-        A resume can drop the note attached to the session, so re-apply it. A
-        short guard keeps the settings endpoint from being called too often.
+        A resume can drop the note attached to the session, so re-apply. A short
+        guard keeps the settings endpoint from being called too often.
         """
         global last_settings_apply
         now = time.monotonic()
@@ -324,36 +312,36 @@ class Presence:
         asyncio.create_task(self._apply_settings())
 
     async def _push_presence(self, ws) -> None:
-        """Set status and custom status again after the session is up.
+        """Set the online status again after the session is up.
 
-        Discord applies presence from IDENTIFY, but a custom status can be
-        dropped when the session is resumed or re-identified. Clients send a
-        PRESENCE_UPDATE; doing the same keeps the note attached to the session.
+        Discord applies presence from IDENTIFY, but a session that resumes or
+        re-identifies can come back with an older presence. Clients send a
+        PRESENCE_UPDATE; this sends one with no activity at all.
         """
         await ws.send(json.dumps({"op": 3, "d": presence_payload()}))
-        log.info(
-            "presence set: status=%s custom_status=%s %s",
-            STATUS,
-            CUSTOM_STATUS,
-            CUSTOM_EMOJI,
-        )
+        log.info("presence set: status=%s custom_status=cleared", STATUS)
 
     async def _apply_settings(self) -> None:
-        """Write the status and the custom status to the account settings.
+        """Clear the custom status and set the online status on the account.
 
         A logged-in client keeps its own choice (for example Do Not Disturb) and
-        can win over a gateway presence, and a gateway presence cannot carry an
-        expiry. PATCH /users/@me/settings stores both on the account. Only these
-        two fields are sent: name, avatar, bio and connections are untouched.
+        can win over a gateway presence. PATCH /users/@me/settings stores the
+        choice on the account. Only these two fields are sent: name, avatar,
+        bio and connections are untouched.
         """
-        custom = custom_status()
-        body = {"status": STATUS, "custom_status": custom}
-        log.info(
-            "account settings PATCH: status=%s text=%r emoji=%r expires_at=%s",
-            STATUS,
-            custom["text"],
-            custom["emoji_name"],
-            custom["expires_at"],
+        bodies = (
+            ("null", {"status": STATUS, "custom_status": None}),
+            (
+                "empty",
+                {
+                    "status": STATUS,
+                    "custom_status": {
+                        "text": "",
+                        "emoji_name": None,
+                        "expires_at": None,
+                    },
+                },
+            ),
         )
 
         def call(method: str, payload: dict | None = None):
@@ -371,19 +359,32 @@ class Presence:
             with urllib.request.urlopen(request, timeout=15) as response:
                 return response.status, json.loads(response.read() or b"{}")
 
-        try:
-            code, _ = await asyncio.to_thread(call, "PATCH", body)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read()[:300].decode("utf-8", "replace")
-            log.error("account settings PATCH refused: HTTP %s %s", exc.code, detail)
+        code = None
+        used = None
+        refusal = ""
+        for name, body in bodies:
+            log.info("account settings PATCH (%s): status=%s", name, STATUS)
+            try:
+                code, _ = await asyncio.to_thread(call, "PATCH", body)
+                used = name
+                break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read()[:300].decode("utf-8", "replace")
+                log.error(
+                    "account settings PATCH (%s) refused: HTTP %s %s",
+                    name,
+                    exc.code,
+                    detail,
+                )
+                refusal = f"PATCH {name} HTTP {exc.code}: {detail}"
+            except Exception as exc:
+                log.exception("account settings PATCH (%s) failed", name)
+                refusal = f"PATCH {name} failed: {type(exc).__name__}"
+
+        if used is None:
             await asyncio.to_thread(
-                safe_report, f"PATCH HTTP {exc.code}: {detail}"
-            )
-            return
-        except Exception as exc:
-            log.exception("account settings PATCH failed")
-            await asyncio.to_thread(
-                safe_report, f"PATCH failed: {type(exc).__name__}"
+                safe_report,
+                f"status not cleared; {refusal}".strip(),
             )
             return
 
@@ -394,31 +395,27 @@ class Presence:
         except Exception:
             log.exception("account settings read back failed")
             await asyncio.to_thread(
-                safe_report, f"PATCH HTTP {code}; read back failed"
+                safe_report, f"PATCH HTTP {code} ({used}); read back failed"
             )
             return
 
         read_status = settings.get("status")
-        read_custom = settings.get("custom_status") or {}
+        text, emoji = read_custom(settings)
         log.info(
-            "account settings read back: status=%r text=%r emoji=%r expires_at=%r",
+            "account settings read back: status=%r text=%r emoji=%r",
             read_status,
-            read_custom.get("text"),
-            read_custom.get("emoji_name"),
-            read_custom.get("expires_at"),
+            text,
+            emoji,
         )
-        ok = (
-            read_status == STATUS
-            and read_custom.get("text") == custom["text"]
-            and read_custom.get("emoji_name") == custom["emoji_name"]
-        )
+        ok = read_status == STATUS and text is None and emoji is None
         summary = (
-            f"PATCH HTTP {code}; status={read_status}; "
-            f"text={read_custom.get('text')}; "
-            f"emoji={read_custom.get('emoji_name')}; "
-            f"expires_at={read_custom.get('expires_at')}; "
+            f"PATCH HTTP {code} ({used}); status={read_status}; "
+            f"text={text}; emoji={emoji}; "
+            f"cleared={'yes' if text is None and emoji is None else 'no'}; "
             f"match={'yes' if ok else 'no'}"
         )
+        if refusal:
+            summary = f"{summary}; also {refusal}"
         await asyncio.to_thread(safe_report, summary)
 
     def _forget_session(self) -> None:
