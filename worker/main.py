@@ -59,6 +59,8 @@ log = logging.getLogger("presence")
 connected = threading.Event()
 last_settings_apply: float | None = None
 SETTINGS_REAPPLY_SECONDS = 300.0
+# The custom status carries a 24 h expiry, so renew it well before it runs out.
+REFRESH_SECONDS = 6 * 60 * 60
 
 
 class FatalGatewayError(RuntimeError):
@@ -112,6 +114,14 @@ def report(summary: str) -> None:
         response.read()
 
 
+def safe_report(summary: str) -> None:
+    """Report the answer, but never let the relay failure stop the daemon."""
+    try:
+        report(summary)
+    except Exception:
+        log.warning("report failed", exc_info=True)
+
+
 class Presence:
     def __init__(self) -> None:
         self.session_id: str | None = None
@@ -159,6 +169,7 @@ class Presence:
             interval = hello["d"]["heartbeat_interval"] / 1000
             self.acked = True
             self._heartbeat_task = asyncio.create_task(self._heartbeat(interval))
+            refresh = asyncio.create_task(self._refresh(ws))
 
             try:
                 if self.session_id:
@@ -196,6 +207,9 @@ class Presence:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
+                refresh.cancel()
+                with suppress(asyncio.CancelledError):
+                    await refresh
                 self.ws = None
 
     async def _heartbeat(self, interval: float) -> None:
@@ -216,47 +230,82 @@ class Presence:
 
     async def _read(self, ws) -> None:
         async for raw in ws:
-            payload = json.loads(raw)
-            op = payload.get("op")
-            if payload.get("s") is not None:
-                self.seq = payload["s"]
+            try:
+                keep_going = await self._handle(ws, raw)
+            except ConnectionClosed:
+                raise
+            except Exception:
+                # One bad event must not end a session that still works.
+                log.exception("one gateway event failed; keeping the session")
+                continue
+            if not keep_going:
+                return
 
-            if op == 11:  # heartbeat acknowledged
-                self.acked = True
-            elif op == 1:  # server wants a heartbeat now
-                self.acked = False
-                await ws.send(json.dumps({"op": 1, "d": self.seq}))
-            elif op == 7:  # reconnect
-                log.info("server asked for a reconnect")
+    async def _handle(self, ws, raw) -> bool:
+        """Handle one gateway payload. Return False to end this session."""
+        payload = json.loads(raw)
+        op = payload.get("op")
+        if payload.get("s") is not None:
+            self.seq = payload["s"]
+
+        if op == 11:  # heartbeat acknowledged
+            self.acked = True
+        elif op == 1:  # server wants a heartbeat now
+            self.acked = False
+            await ws.send(json.dumps({"op": 1, "d": self.seq}))
+        elif op == 7:  # reconnect
+            log.info("server asked for a reconnect")
+            return False
+        elif op == 9:  # invalid session
+            resumable = bool(payload.get("d"))
+            log.warning("invalid session (resumable=%s)", resumable)
+            if not resumable:
+                self._forget_session()
+                await asyncio.sleep(random.uniform(1, 5))
+            return False
+        elif op == 0:
+            event = payload.get("t")
+            if event == "READY":
+                data = payload["d"]
+                self.session_id = data["session_id"]
+                self.resume_url = data.get("resume_gateway_url", GATEWAY_URL)
+                user = data.get("user", {})
+                log.info(
+                    "connected as %s (%s) with presence %s",
+                    user.get("username"),
+                    user.get("id"),
+                    STATUS,
+                )
+                connected.set()
+                await self._push_presence(ws)
+                self._schedule_settings()
+            elif event == "RESUMED":
+                log.info("session resumed")
+                connected.set()
+                await self._push_presence(ws)
+                self._schedule_settings()
+        return True
+
+    async def _refresh(self, ws) -> None:
+        """Renew the note and the status while the session stays up.
+
+        The custom status expires after 24 h, and a long session never asks for
+        the settings again. This keeps it alive without waiting for a reconnect.
+        """
+        while True:
+            await asyncio.sleep(REFRESH_SECONDS)
+            if self.ws is not ws:
                 return
-            elif op == 9:  # invalid session
-                resumable = bool(payload.get("d"))
-                log.warning("invalid session (resumable=%s)", resumable)
-                if not resumable:
-                    self._forget_session()
-                    await asyncio.sleep(random.uniform(1, 5))
+            try:
+                await self._push_presence(ws)
+            except ConnectionClosed:
                 return
-            elif op == 0:
-                event = payload.get("t")
-                if event == "READY":
-                    data = payload["d"]
-                    self.session_id = data["session_id"]
-                    self.resume_url = data.get("resume_gateway_url", GATEWAY_URL)
-                    user = data.get("user", {})
-                    log.info(
-                        "connected as %s (%s) with presence %s",
-                        user.get("username"),
-                        user.get("id"),
-                        STATUS,
-                    )
-                    connected.set()
-                    await self._push_presence(ws)
-                    self._schedule_settings()
-                elif event == "RESUMED":
-                    log.info("session resumed")
-                    connected.set()
-                    await self._push_presence(ws)
-                    self._schedule_settings()
+            except Exception:
+                log.exception("presence renewal failed")
+            try:
+                await self._apply_settings()
+            except Exception:
+                log.exception("settings renewal failed")
 
     def _schedule_settings(self) -> None:
         """Apply the account settings now, and again after a long gap.
@@ -327,11 +376,15 @@ class Presence:
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             log.error("account settings PATCH refused: HTTP %s %s", exc.code, detail)
-            await asyncio.to_thread(report, f"PATCH HTTP {exc.code}: {detail}")
+            await asyncio.to_thread(
+                safe_report, f"PATCH HTTP {exc.code}: {detail}"
+            )
             return
         except Exception as exc:
             log.exception("account settings PATCH failed")
-            await asyncio.to_thread(report, f"PATCH failed: {type(exc).__name__}")
+            await asyncio.to_thread(
+                safe_report, f"PATCH failed: {type(exc).__name__}"
+            )
             return
 
         log.info("account settings PATCH answered HTTP %s", code)
@@ -340,7 +393,9 @@ class Presence:
             _, settings = await asyncio.to_thread(call, "GET")
         except Exception:
             log.exception("account settings read back failed")
-            await asyncio.to_thread(report, f"PATCH HTTP {code}; read back failed")
+            await asyncio.to_thread(
+                safe_report, f"PATCH HTTP {code}; read back failed"
+            )
             return
 
         read_status = settings.get("status")
@@ -364,7 +419,7 @@ class Presence:
             f"expires_at={read_custom.get('expires_at')}; "
             f"match={'yes' if ok else 'no'}"
         )
-        await asyncio.to_thread(report, summary)
+        await asyncio.to_thread(safe_report, summary)
 
     def _forget_session(self) -> None:
         self.session_id = None
