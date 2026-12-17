@@ -2,8 +2,9 @@
 """
 Holds one Discord gateway session open so the account's presence stays online.
 
-The account shows Online with no custom status. The daemon clears any custom
-status it finds, and it renews that empty state while the session stays up.
+The account shows Online with a Rich Presence activity, "Watching Sundar Gutka"
+(activity type 3). The daemon clears any custom status it finds and renews the
+same presence while the session stays up.
 
 Automating a user account is against Discord's Terms of Service. Use at your own
 risk, and never commit or share the token: it is full access to the account.
@@ -11,6 +12,7 @@ risk, and never commit or share the token: it is full access to the account.
 Configuration (environment variables):
   DISCORD_TOKEN          required, the account token
   DISCORD_STATUS         online | idle | dnd | invisible   (default: online)
+  DISCORD_ACTIVITY_TEXT  activity text for Watching          (default: Sundar Gutka)
   PORT                   optional: serve a plain-text health page on this port
 """
 
@@ -35,6 +37,11 @@ API_BASE = "https://discord.com/api/v10"
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = os.environ.get("DISCORD_STATUS", "online").strip().lower()
+ACTIVITY_TEXT = (
+    os.environ.get("DISCORD_ACTIVITY_TEXT", "Sundar Gutka").strip()
+    or "Sundar Gutka"
+)
+ACTIVITY_TYPE = 3  # 3 = Watching
 
 # Public write-only report channel, so the settings answer can be read back
 # without runtime logs. It carries only the status strings, never the token.
@@ -64,9 +71,18 @@ class FatalGatewayError(RuntimeError):
     pass
 
 
+def activity_label() -> str:
+    return f"Watching {ACTIVITY_TEXT}"
+
+
 def presence_payload() -> dict:
-    """Online, with no activity of any kind (no custom status)."""
-    return {"status": STATUS, "afk": False, "since": 0, "activities": []}
+    """Online, watching the activity, with no custom status."""
+    return {
+        "status": STATUS,
+        "afk": False,
+        "since": 0,
+        "activities": [{"name": ACTIVITY_TEXT, "type": ACTIVITY_TYPE}],
+    }
 
 
 def identify_payload() -> dict:
@@ -118,6 +134,8 @@ class Presence:
         self.ws = None
         self.acked = True
         self._heartbeat_task: asyncio.Task | None = None
+        self.user_id: str | None = None
+        self.last_presence_sent_at: float | None = None
 
     async def run_forever(self) -> None:
         backoff = 1.0
@@ -182,10 +200,21 @@ class Presence:
                     await self._read(ws)
                 except ConnectionClosed as exc:
                     code = exc.rcvd.code if exc.rcvd is not None else None
+                    reason = (exc.rcvd.reason if exc.rcvd is not None else "") or ""
                     if code in FATAL_CLOSE_CODES:
                         raise FatalGatewayError(
                             f"{FATAL_CLOSE_CODES[code]} (close code {code})"
                         ) from exc
+                    if (
+                        self.last_presence_sent_at is not None
+                        and time.monotonic() - self.last_presence_sent_at < 30
+                    ):
+                        detail = (
+                            "gateway closed soon after presence send: "
+                            f"code={code} reason={reason!r}"
+                        )
+                        log.error("%s", detail)
+                        await asyncio.to_thread(safe_report, detail)
                     if code in (4007, 4009):
                         self._forget_session()
                     raise
@@ -258,11 +287,13 @@ class Presence:
                 self.session_id = data["session_id"]
                 self.resume_url = data.get("resume_gateway_url", GATEWAY_URL)
                 user = data.get("user", {})
+                self.user_id = user.get("id")
                 log.info(
-                    "connected as %s (%s) with presence %s",
+                    "connected as %s (%s) with presence %s, activity %s",
                     user.get("username"),
                     user.get("id"),
                     STATUS,
+                    activity_label(),
                 )
                 connected.set()
                 await self._push_presence(ws)
@@ -272,13 +303,33 @@ class Presence:
                 connected.set()
                 await self._push_presence(ws)
                 self._schedule_settings()
+            elif event == "PRESENCE_UPDATE":
+                await self._read_back_presence(payload.get("d") or {})
         return True
 
-    async def _refresh(self, ws) -> None:
-        """Renew the empty status while the session stays up.
+    async def _read_back_presence(self, data: dict) -> None:
+        """Log Discord's own view of this account's presence when it arrives."""
+        user = data.get("user") or {}
+        if not self.user_id or user.get("id") != self.user_id:
+            return
+        activities = data.get("activities") or []
+        names = []
+        for item in activities:
+            if isinstance(item, dict):
+                names.append(f"{item.get('type')}:{item.get('name')}")
+        summary = (
+            f"own presence read back: status={data.get('status')}; "
+            f"activities=[{', '.join(names)}]"
+        )
+        log.info("%s", summary)
+        await asyncio.to_thread(safe_report, summary)
 
-        The renewal repeats the cleared state, so no old text can come back. A
-        long session never asks for the settings again by itself.
+    async def _refresh(self, ws) -> None:
+        """Renew the online status and the activity while the session stays up.
+
+        The renewal repeats the same presence and the cleared custom status, so
+        the activity cannot expire and no old text can come back. A long session
+        never asks for the settings again by itself.
         """
         while True:
             await asyncio.sleep(REFRESH_SECONDS)
@@ -312,14 +363,33 @@ class Presence:
         asyncio.create_task(self._apply_settings())
 
     async def _push_presence(self, ws) -> None:
-        """Set the online status again after the session is up.
+        """Show the Watching activity with the online status, no custom status.
 
-        Discord applies presence from IDENTIFY, but a session that resumes or
-        re-identifies can come back with an older presence. Clients send a
-        PRESENCE_UPDATE; this sends one with no activity at all.
+        Discord applies presence from IDENTIFY, but an activity can drop when a
+        session resumes or re-identifies. Clients send a PRESENCE_UPDATE; doing
+        the same keeps the activity attached to the session.
         """
         await ws.send(json.dumps({"op": 3, "d": presence_payload()}))
-        log.info("presence set: status=%s custom_status=cleared", STATUS)
+        self.last_presence_sent_at = time.monotonic()
+        log.info(
+            "presence set: status=%s activity=%s (type %s); custom_status=cleared",
+            STATUS,
+            ACTIVITY_TEXT,
+            ACTIVITY_TYPE,
+        )
+        asyncio.create_task(self._confirm_presence(ws))
+
+    async def _confirm_presence(self, ws) -> None:
+        """Report that the gateway stayed open after the activity update."""
+        await asyncio.sleep(2)
+        if self.ws is not ws:
+            return
+        summary = (
+            f"activity sent: {activity_label()} (type {ACTIVITY_TYPE}); "
+            f"status={STATUS}; gateway open 2s after send=yes"
+        )
+        log.info("%s", summary)
+        await asyncio.to_thread(safe_report, summary)
 
     async def _apply_settings(self) -> None:
         """Clear the custom status and set the online status on the account.
@@ -412,7 +482,8 @@ class Presence:
             f"PATCH HTTP {code} ({used}); status={read_status}; "
             f"text={text}; emoji={emoji}; "
             f"cleared={'yes' if text is None and emoji is None else 'no'}; "
-            f"match={'yes' if ok else 'no'}"
+            f"match={'yes' if ok else 'no'}; "
+            f"activity={activity_label()} (type {ACTIVITY_TYPE})"
         )
         if refusal:
             summary = f"{summary}; also {refusal}"
