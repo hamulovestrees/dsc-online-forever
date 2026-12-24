@@ -2,9 +2,9 @@
 """
 Holds one Discord gateway session open so the account keeps its status.
 
-The account shows Do Not Disturb with a custom status of the pin emoji and the
-text "YEG" (default: 📍YEG). The daemon sends that status on connect, on every
-resume, and again every 6 hours so it never expires.
+The account shows Do Not Disturb with a custom status of the take-off emoji
+(default: 🛫, emoji only, no text). The daemon sends that status on connect, on
+every resume, and again every 6 hours so it never expires.
 
 Automating a user account is against Discord's Terms of Service. Use at your own
 risk, and never commit or share the token: it is full access to the account.
@@ -12,8 +12,8 @@ risk, and never commit or share the token: it is full access to the account.
 Configuration (environment variables):
   DISCORD_TOKEN                   required, the account token
   DISCORD_STATUS                  online | idle | dnd | invisible (default: dnd)
-  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: 📍)
-  DISCORD_CUSTOM_STATUS_TEXT      custom status text             (default: YEG)
+  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: 🛫)
+  DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
   PORT                            optional: health page on this port
 """
 
@@ -39,11 +39,10 @@ API_BASE = "https://discord.com/api/v10"
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = os.environ.get("DISCORD_STATUS", "dnd").strip().lower() or "dnd"
 CUSTOM_EMOJI = (
-    os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "📍").strip() or "📍"
+    os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "🛫").strip() or "🛫"
 )
-CUSTOM_TEXT = (
-    os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "YEG").strip() or "YEG"
-)
+# An empty text is valid: the custom status is then the emoji alone.
+CUSTOM_TEXT = os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "").strip()
 # Fixed at start so the idle timer does not reset on every renewal.
 IDLE_SINCE = int(time.time() * 1000)
 
@@ -76,7 +75,9 @@ class FatalGatewayError(RuntimeError):
 
 
 def custom_status_label() -> str:
-    return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
+    if CUSTOM_TEXT:
+        return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
+    return CUSTOM_EMOJI
 
 
 def presence_payload() -> dict:
@@ -405,8 +406,8 @@ class Presence:
         A logged-in client keeps its own choice (for example Online) and can win
         over a gateway presence. PATCH /users/@me/settings stores the choice on
         the account. Only these two fields are sent: name, avatar, bio and
-        connections are untouched. The custom status is the pin emoji plus the
-        text YEG, with no expiry.
+        connections are untouched. The custom status is the take-off emoji alone
+        (no text), with no expiry.
         """
         bodies = (
             (
@@ -498,18 +499,14 @@ class Presence:
             emoji,
             expires,
         )
-        same_text = text in (
-            CUSTOM_TEXT,
-            f"{CUSTOM_EMOJI}{CUSTOM_TEXT}",
-        )
-        custom_ok = same_text and expires is None and emoji in (
-            CUSTOM_EMOJI,
-            None,
-        )
+        emoji_only = f"{CUSTOM_EMOJI}{CUSTOM_TEXT}"
+        same_text = text in (CUSTOM_TEXT or None, emoji_only)
+        emoji_ok = emoji == CUSTOM_EMOJI or (emoji is None and text == emoji_only)
+        custom_ok = same_text and expires is None and emoji_ok
         ok = read_status == STATUS and custom_ok
         summary = (
             f"PATCH HTTP {code} ({used}); status={read_status}; "
-            f"text={text}; emoji={emoji}; expires_at={expires}; "
+            f"text={text if text else '(none)'}; emoji={emoji}; expires_at={expires}; "
             f"custom_match={'yes' if custom_ok else 'no'}; "
             f"match={'yes' if ok else 'no'}"
         )
