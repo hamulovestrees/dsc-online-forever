@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Holds one Discord gateway session open so the account's presence stays online.
+Holds one Discord gateway session open so the account keeps its status.
 
-The account shows Online with a Rich Presence activity, "Watching Sundar Gutka"
-(activity type 3). The daemon clears any custom status it finds and renews the
-same presence while the session stays up.
+The account shows Do Not Disturb with a custom status of the pin emoji and the
+text "YEG" (default: 📍YEG). The daemon sends that status on connect, on every
+resume, and again every 6 hours so it never expires.
 
 Automating a user account is against Discord's Terms of Service. Use at your own
 risk, and never commit or share the token: it is full access to the account.
 
 Configuration (environment variables):
-  DISCORD_TOKEN          required, the account token
-  DISCORD_STATUS         online | idle | dnd | invisible   (default: online)
-  DISCORD_ACTIVITY_TEXT  activity text for Watching          (default: Sundar Gutka)
-  PORT                   optional: serve a plain-text health page on this port
+  DISCORD_TOKEN                   required, the account token
+  DISCORD_STATUS                  online | idle | dnd | invisible (default: dnd)
+  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: 📍)
+  DISCORD_CUSTOM_STATUS_TEXT      custom status text             (default: YEG)
+  PORT                            optional: health page on this port
 """
 
 from __future__ import annotations
@@ -36,12 +37,15 @@ GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 API_BASE = "https://discord.com/api/v10"
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
-STATUS = os.environ.get("DISCORD_STATUS", "online").strip().lower()
-ACTIVITY_TEXT = (
-    os.environ.get("DISCORD_ACTIVITY_TEXT", "Sundar Gutka").strip()
-    or "Sundar Gutka"
+STATUS = os.environ.get("DISCORD_STATUS", "dnd").strip().lower() or "dnd"
+CUSTOM_EMOJI = (
+    os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "📍").strip() or "📍"
 )
-ACTIVITY_TYPE = 3  # 3 = Watching
+CUSTOM_TEXT = (
+    os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "YEG").strip() or "YEG"
+)
+# Fixed at start so the idle timer does not reset on every renewal.
+IDLE_SINCE = int(time.time() * 1000)
 
 # Public write-only report channel, so the settings answer can be read back
 # without runtime logs. It carries only the status strings, never the token.
@@ -63,7 +67,7 @@ log = logging.getLogger("presence")
 connected = threading.Event()
 last_settings_apply: float | None = None
 SETTINGS_REAPPLY_SECONDS = 300.0
-# Re-assert the empty status now and then, so a long session cannot drift.
+# Re-assert the status and custom status now and then, so they cannot drift.
 REFRESH_SECONDS = 6 * 60 * 60
 
 
@@ -71,17 +75,17 @@ class FatalGatewayError(RuntimeError):
     pass
 
 
-def activity_label() -> str:
-    return f"Watching {ACTIVITY_TEXT}"
+def custom_status_label() -> str:
+    return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
 
 
 def presence_payload() -> dict:
-    """Online, watching the activity, with no custom status."""
+    """Status only, with no activity card. The custom status is set by PATCH."""
     return {
         "status": STATUS,
         "afk": False,
-        "since": 0,
-        "activities": [{"name": ACTIVITY_TEXT, "type": ACTIVITY_TYPE}],
+        "since": IDLE_SINCE if STATUS == "idle" else 0,
+        "activities": [],
     }
 
 
@@ -117,13 +121,16 @@ def safe_report(summary: str) -> None:
         log.warning("report failed", exc_info=True)
 
 
-def read_custom(settings: dict) -> tuple[str | None, str | None]:
+def read_custom(
+    settings: dict,
+) -> tuple[str | None, str | None, str | None]:
     custom = settings.get("custom_status") or {}
     if not isinstance(custom, dict):
-        return None, None
+        return None, None, None
     text = custom.get("text") or None
     emoji = custom.get("emoji_name") or None
-    return text, emoji
+    expires = custom.get("expires_at") or None
+    return text, emoji, expires
 
 
 class Presence:
@@ -289,11 +296,11 @@ class Presence:
                 user = data.get("user", {})
                 self.user_id = user.get("id")
                 log.info(
-                    "connected as %s (%s) with presence %s, activity %s",
+                    "connected as %s (%s) with status %s, custom status %s",
                     user.get("username"),
                     user.get("id"),
                     STATUS,
-                    activity_label(),
+                    custom_status_label(),
                 )
                 connected.set()
                 await self._push_presence(ws)
@@ -325,10 +332,10 @@ class Presence:
         await asyncio.to_thread(safe_report, summary)
 
     async def _refresh(self, ws) -> None:
-        """Renew the online status and the activity while the session stays up.
+        """Renew the status and the custom status while the session stays up.
 
-        The renewal repeats the same presence and the cleared custom status, so
-        the activity cannot expire and no old text can come back. A long session
+        The renewal repeats the same status and the same custom status with no
+        expiry, so it cannot drop and no old text can come back. A long session
         never asks for the settings again by itself.
         """
         while True:
@@ -347,7 +354,7 @@ class Presence:
                 log.exception("settings renewal failed")
 
     def _schedule_settings(self) -> None:
-        """Clear the account status now, and again after a long gap.
+        """Set the account status now, and again after a long gap.
 
         A resume can drop the note attached to the session, so re-apply. A short
         guard keeps the settings endpoint from being called too often.
@@ -363,50 +370,62 @@ class Presence:
         asyncio.create_task(self._apply_settings())
 
     async def _push_presence(self, ws) -> None:
-        """Show the Watching activity with the online status, no custom status.
+        """Send the status with no activity card.
 
-        Discord applies presence from IDENTIFY, but an activity can drop when a
-        session resumes or re-identifies. Clients send a PRESENCE_UPDATE; doing
-        the same keeps the activity attached to the session.
+        Discord applies presence from IDENTIFY. Sending a PRESENCE_UPDATE after
+        READY, RESUMED and on renewal keeps the status attached to the session.
+        The custom status is set by the settings PATCH.
         """
         await ws.send(json.dumps({"op": 3, "d": presence_payload()}))
         self.last_presence_sent_at = time.monotonic()
         log.info(
-            "presence set: status=%s activity=%s (type %s); custom_status=cleared",
+            "gateway presence sent: status=%s; activities=[]; "
+            "custom status=%s",
             STATUS,
-            ACTIVITY_TEXT,
-            ACTIVITY_TYPE,
+            custom_status_label(),
         )
         asyncio.create_task(self._confirm_presence(ws))
 
     async def _confirm_presence(self, ws) -> None:
-        """Report that the gateway stayed open after the activity update."""
+        """Report that the gateway stayed open after the presence update."""
         await asyncio.sleep(2)
         if self.ws is not ws:
             return
         summary = (
-            f"activity sent: {activity_label()} (type {ACTIVITY_TYPE}); "
-            f"status={STATUS}; gateway open 2s after send=yes"
+            f"gateway presence sent: status={STATUS}; activities=[]; "
+            f"custom status={custom_status_label()}; "
+            f"gateway open 2s after send=yes"
         )
         log.info("%s", summary)
         await asyncio.to_thread(safe_report, summary)
 
     async def _apply_settings(self) -> None:
-        """Clear the custom status and set the online status on the account.
+        """Set the status and the custom status on the account.
 
-        A logged-in client keeps its own choice (for example Do Not Disturb) and
-        can win over a gateway presence. PATCH /users/@me/settings stores the
-        choice on the account. Only these two fields are sent: name, avatar,
-        bio and connections are untouched.
+        A logged-in client keeps its own choice (for example Online) and can win
+        over a gateway presence. PATCH /users/@me/settings stores the choice on
+        the account. Only these two fields are sent: name, avatar, bio and
+        connections are untouched. The custom status is the pin emoji plus the
+        text YEG, with no expiry.
         """
         bodies = (
-            ("null", {"status": STATUS, "custom_status": None}),
             (
-                "empty",
+                "emoji-and-text",
                 {
                     "status": STATUS,
                     "custom_status": {
-                        "text": "",
+                        "text": CUSTOM_TEXT,
+                        "emoji_name": CUSTOM_EMOJI,
+                        "expires_at": None,
+                    },
+                },
+            ),
+            (
+                "emoji-in-text",
+                {
+                    "status": STATUS,
+                    "custom_status": {
+                        "text": f"{CUSTOM_EMOJI}{CUSTOM_TEXT}",
                         "emoji_name": None,
                         "expires_at": None,
                     },
@@ -454,7 +473,7 @@ class Presence:
         if used is None:
             await asyncio.to_thread(
                 safe_report,
-                f"status not cleared; {refusal}".strip(),
+                f"status not set; {refusal}".strip(),
             )
             return
 
@@ -470,20 +489,29 @@ class Presence:
             return
 
         read_status = settings.get("status")
-        text, emoji = read_custom(settings)
+        text, emoji, expires = read_custom(settings)
         log.info(
-            "account settings read back: status=%r text=%r emoji=%r",
+            "account settings read back: status=%r text=%r emoji=%r "
+            "expires_at=%r",
             read_status,
             text,
             emoji,
+            expires,
         )
-        ok = read_status == STATUS and text is None and emoji is None
+        same_text = text in (
+            CUSTOM_TEXT,
+            f"{CUSTOM_EMOJI}{CUSTOM_TEXT}",
+        )
+        custom_ok = same_text and expires is None and emoji in (
+            CUSTOM_EMOJI,
+            None,
+        )
+        ok = read_status == STATUS and custom_ok
         summary = (
             f"PATCH HTTP {code} ({used}); status={read_status}; "
-            f"text={text}; emoji={emoji}; "
-            f"cleared={'yes' if text is None and emoji is None else 'no'}; "
-            f"match={'yes' if ok else 'no'}; "
-            f"activity={activity_label()} (type {ACTIVITY_TYPE})"
+            f"text={text}; emoji={emoji}; expires_at={expires}; "
+            f"custom_match={'yes' if custom_ok else 'no'}; "
+            f"match={'yes' if ok else 'no'}"
         )
         if refusal:
             summary = f"{summary}; also {refusal}"
