@@ -2,17 +2,17 @@
 """
 Holds one Discord gateway session open so the account keeps its status.
 
-The account shows Do Not Disturb with a custom status of the take-off emoji
-(default: 🛫, emoji only, no text). The daemon sends that status on connect, on
-every resume, and again every 6 hours so it never expires.
+The account shows Invisible (offline to other people) with no custom status.
+The daemon sends that status on connect, on every resume, and again every 6
+hours so it never expires.
 
 Automating a user account is against Discord's Terms of Service. Use at your own
 risk, and never commit or share the token: it is full access to the account.
 
 Configuration (environment variables):
   DISCORD_TOKEN                   required, the account token
-  DISCORD_STATUS                  online | idle | dnd | invisible (default: dnd)
-  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: 🛫)
+  DISCORD_STATUS                  online | idle | dnd | invisible (default: invisible)
+  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: empty)
   DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
   PORT                            optional: health page on this port
 """
@@ -37,12 +37,14 @@ GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 API_BASE = "https://discord.com/api/v10"
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
-STATUS = os.environ.get("DISCORD_STATUS", "dnd").strip().lower() or "dnd"
-CUSTOM_EMOJI = (
-    os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "🛫").strip() or "🛫"
+STATUS = (
+    os.environ.get("DISCORD_STATUS", "invisible").strip().lower() or "invisible"
 )
+CUSTOM_EMOJI = os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "").strip()
 # An empty text is valid: the custom status is then the emoji alone.
 CUSTOM_TEXT = os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "").strip()
+# With no emoji and no text, there is no custom status and it is cleared.
+HAS_CUSTOM = bool(CUSTOM_EMOJI or CUSTOM_TEXT)
 # Fixed at start so the idle timer does not reset on every renewal.
 IDLE_SINCE = int(time.time() * 1000)
 
@@ -75,9 +77,9 @@ class FatalGatewayError(RuntimeError):
 
 
 def custom_status_label() -> str:
-    if CUSTOM_TEXT:
+    if CUSTOM_EMOJI and CUSTOM_TEXT:
         return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
-    return CUSTOM_EMOJI
+    return CUSTOM_EMOJI or CUSTOM_TEXT or "(none)"
 
 
 def presence_payload() -> dict:
@@ -406,33 +408,41 @@ class Presence:
         A logged-in client keeps its own choice (for example Online) and can win
         over a gateway presence. PATCH /users/@me/settings stores the choice on
         the account. Only these two fields are sent: name, avatar, bio and
-        connections are untouched. The custom status is the take-off emoji alone
-        (no text), with no expiry.
+        connections are untouched. With no custom status configured, the
+        existing custom status is cleared.
         """
-        bodies = (
-            (
-                "emoji-and-text",
-                {
-                    "status": STATUS,
-                    "custom_status": {
-                        "text": CUSTOM_TEXT,
-                        "emoji_name": CUSTOM_EMOJI,
-                        "expires_at": None,
+        if HAS_CUSTOM:
+            bodies = (
+                (
+                    "emoji-and-text",
+                    {
+                        "status": STATUS,
+                        "custom_status": {
+                            "text": CUSTOM_TEXT,
+                            "emoji_name": CUSTOM_EMOJI,
+                            "expires_at": None,
+                        },
                     },
-                },
-            ),
-            (
-                "emoji-in-text",
-                {
-                    "status": STATUS,
-                    "custom_status": {
-                        "text": f"{CUSTOM_EMOJI}{CUSTOM_TEXT}",
-                        "emoji_name": None,
-                        "expires_at": None,
+                ),
+                (
+                    "emoji-in-text",
+                    {
+                        "status": STATUS,
+                        "custom_status": {
+                            "text": f"{CUSTOM_EMOJI}{CUSTOM_TEXT}",
+                            "emoji_name": None,
+                            "expires_at": None,
+                        },
                     },
-                },
-            ),
-        )
+                ),
+            )
+        else:
+            bodies = (
+                (
+                    "clear-custom",
+                    {"status": STATUS, "custom_status": None},
+                ),
+            )
 
         def call(method: str, payload: dict | None = None):
             data = json.dumps(payload).encode() if payload is not None else None
@@ -499,10 +509,15 @@ class Presence:
             emoji,
             expires,
         )
-        emoji_only = f"{CUSTOM_EMOJI}{CUSTOM_TEXT}"
-        same_text = text in (CUSTOM_TEXT or None, emoji_only)
-        emoji_ok = emoji == CUSTOM_EMOJI or (emoji is None and text == emoji_only)
-        custom_ok = same_text and expires is None and emoji_ok
+        if HAS_CUSTOM:
+            emoji_only = f"{CUSTOM_EMOJI}{CUSTOM_TEXT}"
+            same_text = text in (CUSTOM_TEXT or None, emoji_only)
+            emoji_ok = emoji == CUSTOM_EMOJI or (
+                emoji is None and text == emoji_only
+            )
+            custom_ok = same_text and expires is None and emoji_ok
+        else:
+            custom_ok = text is None and emoji is None and expires is None
         ok = read_status == STATUS and custom_ok
         summary = (
             f"PATCH HTTP {code} ({used}); status={read_status}; "
