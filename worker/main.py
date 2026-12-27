@@ -60,7 +60,7 @@ SPOTIFY_ON = os.environ.get("DISCORD_SPOTIFY", "").strip().lower() in (
 SPOTIFY_TRACK = {
     "track_id": "18VIbZaaD2kyOocDWoqjSL",
     "title": "Sohne Lagde",
-    "artists": "Sidhu Moose Wala; The PropheC",
+    "artists": "Sohne Lagde",
     "album": "Sohne Lagde - Single",
     "album_id": "2eFChA0W4kl7rjv5reHxAC",
     "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "4aopF0aU0Nbu5GtSorXV0W"],
