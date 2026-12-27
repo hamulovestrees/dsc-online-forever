@@ -58,14 +58,14 @@ SPOTIFY_ON = os.environ.get("DISCORD_SPOTIFY", "").strip().lower() in (
     "yes",
 )
 SPOTIFY_TRACK = {
-    "track_id": "18VIbZaaD2kyOocDWoqjSL",
-    "title": "Sohne Lagde",
-    "artists": "Sohne Lagde",
-    "album": "Sohne Lagde - Single",
-    "album_id": "2eFChA0W4kl7rjv5reHxAC",
-    "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "4aopF0aU0Nbu5GtSorXV0W"],
-    "image_id": "ab67616d0000b273e5bd54114d0c276f39a73c38",
-    "duration_ms": 205380,
+    "track_id": "7jtS87sNxeaMfONiQMhDOT",
+    "title": "US",
+    "artists": "Sidhu Moose Wala",
+    "album": "Moosetape",
+    "album_id": "3mL4404mOYuYg92wACePvX",
+    "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "5cBFMoMgcAt03YL2r0tS25"],
+    "image_id": "ab67616d0000b27391beeebe0b857ca08674b41f",
+    "duration_ms": 230000,
 }
 
 # Public write-only report channel, so the settings answer can be read back
