@@ -14,6 +14,7 @@ Configuration (environment variables):
   DISCORD_STATUS                  online | idle | dnd | invisible (default: invisible)
   DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: empty)
   DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
+  DISCORD_SPOTIFY                 on | off: show "Listening to Spotify" (default: off)
   PORT                            optional: health page on this port
 """
 
@@ -48,6 +49,25 @@ HAS_CUSTOM = bool(CUSTOM_EMOJI or CUSTOM_TEXT)
 # Fixed at start so the idle timer does not reset on every renewal.
 IDLE_SINCE = int(time.time() * 1000)
 
+# Optional "Listening to Spotify" activity. Real track data makes the card show
+# the cover, the song, the artist and a moving progress bar.
+SPOTIFY_ON = os.environ.get("DISCORD_SPOTIFY", "").strip().lower() in (
+    "1",
+    "on",
+    "true",
+    "yes",
+)
+SPOTIFY_TRACK = {
+    "track_id": "18VIbZaaD2kyOocDWoqjSL",
+    "title": "Sohne Lagde",
+    "artists": "Sidhu Moose Wala; The PropheC",
+    "album": "Sohne Lagde - Single",
+    "album_id": "2eFChA0W4kl7rjv5reHxAC",
+    "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "4aopF0aU0Nbu5GtSorXV0W"],
+    "image_id": "ab67616d0000b273e5bd54114d0c276f39a73c38",
+    "duration_ms": 205380,
+}
+
 # Public write-only report channel, so the settings answer can be read back
 # without runtime logs. It carries only the status strings, never the token.
 REPORT_URL = "https://ntfy.sh/dsc-presence-status-4b8e21d7"
@@ -76,19 +96,69 @@ class FatalGatewayError(RuntimeError):
     pass
 
 
+def activity_label(activities: list) -> str:
+    if not activities:
+        return "[]"
+    parts = []
+    for item in activities:
+        times = item.get("timestamps") or {}
+        pos = ""
+        if times.get("start") and times.get("end"):
+            elapsed = int(time.time()) - int(times["start"]) // 1000
+            length = int(times["end"] - times["start"]) // 1000
+            pos = f" at {max(0, elapsed)}s/{length}s"
+        parts.append(
+            f"[{item.get('type')}:{item.get('name')} - {item.get('details')} by "
+            f"{item.get('state')}{pos}]"
+        )
+    return ", ".join(parts)
+
+
 def custom_status_label() -> str:
     if CUSTOM_EMOJI and CUSTOM_TEXT:
         return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
     return CUSTOM_EMOJI or CUSTOM_TEXT or "(none)"
 
 
-def presence_payload() -> dict:
-    """Status only, with no activity card. The custom status is set by PATCH."""
+def make_spotify_activity(user_id: str | None) -> dict:
+    """Build the same Listening activity a real Spotify session sends.
+
+    The position is random inside the song, so the time bar looks like someone
+    is partway through the track.
+    """
+    track = SPOTIFY_TRACK
+    duration = track["duration_ms"]
+    position = random.randint(20000, duration - 20000)
+    start = int(time.time() * 1000) - position
+    activity = {
+        "type": 2,
+        "name": "Spotify",
+        "details": track["title"],
+        "state": track["artists"],
+        "timestamps": {"start": start, "end": start + duration},
+        "sync_id": track["track_id"],
+        "assets": {
+            "large_image": f"spotify:{track['image_id']}",
+            "large_text": track["album"],
+        },
+        "metadata": {
+            "album_id": track["album_id"],
+            "artist_ids": track["artist_ids"],
+        },
+        "flags": 48,
+    }
+    if user_id:
+        activity["party"] = {"id": f"spotify:{user_id}"}
+    return activity
+
+
+def presence_payload(activities: list | None = None) -> dict:
+    """Status plus optional activity cards. The custom status is set by PATCH."""
     return {
         "status": STATUS,
         "afk": False,
         "since": IDLE_SINCE if STATUS == "idle" else 0,
-        "activities": [],
+        "activities": activities or [],
     }
 
 
@@ -146,6 +216,7 @@ class Presence:
         self._heartbeat_task: asyncio.Task | None = None
         self.user_id: str | None = None
         self.last_presence_sent_at: float | None = None
+        self.spotify_activity: dict | None = None
 
     async def run_forever(self) -> None:
         backoff = 1.0
@@ -306,6 +377,8 @@ class Presence:
                     custom_status_label(),
                 )
                 connected.set()
+                if SPOTIFY_ON:
+                    self.spotify_activity = make_spotify_activity(self.user_id)
                 await self._push_presence(ws)
                 self._schedule_settings()
             elif event == "RESUMED":
@@ -345,6 +418,8 @@ class Presence:
             await asyncio.sleep(REFRESH_SECONDS)
             if self.ws is not ws:
                 return
+            if SPOTIFY_ON:
+                self.spotify_activity = make_spotify_activity(self.user_id)
             try:
                 await self._push_presence(ws)
             except ConnectionClosed:
@@ -379,12 +454,14 @@ class Presence:
         READY, RESUMED and on renewal keeps the status attached to the session.
         The custom status is set by the settings PATCH.
         """
-        await ws.send(json.dumps({"op": 3, "d": presence_payload()}))
+        activities = [self.spotify_activity] if self.spotify_activity else []
+        await ws.send(json.dumps({"op": 3, "d": presence_payload(activities)}))
         self.last_presence_sent_at = time.monotonic()
         log.info(
-            "gateway presence sent: status=%s; activities=[]; "
+            "gateway presence sent: status=%s; activities=%s; "
             "custom status=%s",
             STATUS,
+            activity_label(activities),
             custom_status_label(),
         )
         asyncio.create_task(self._confirm_presence(ws))
@@ -394,8 +471,9 @@ class Presence:
         await asyncio.sleep(2)
         if self.ws is not ws:
             return
+        activities = [self.spotify_activity] if self.spotify_activity else []
         summary = (
-            f"gateway presence sent: status={STATUS}; activities=[]; "
+            f"gateway presence sent: status={STATUS}; activities={activity_label(activities)}; "
             f"custom status={custom_status_label()}; "
             f"gateway open 2s after send=yes"
         )
