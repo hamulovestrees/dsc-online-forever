@@ -15,6 +15,7 @@ Configuration (environment variables):
   DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: empty)
   DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
   DISCORD_SPOTIFY                 on | off: show "Listening to Spotify" (default: off)
+  DISCORD_PLAYING                 text: show "Playing <text>"  (default: empty)
   PORT                            optional: health page on this port
 """
 
@@ -48,6 +49,10 @@ CUSTOM_TEXT = os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "").strip()
 HAS_CUSTOM = bool(CUSTOM_EMOJI or CUSTOM_TEXT)
 # Fixed at start so the idle timer does not reset on every renewal.
 IDLE_SINCE = int(time.time() * 1000)
+
+# Optional "Playing ..." activity card. Text is the whole name shown after
+# "Playing", for example "Roblox: 2 Player Obby".
+PLAYING_NAME = os.environ.get("DISCORD_PLAYING", "").strip()
 
 # Optional "Listening to Spotify" activity. Real track data makes the card show
 # the cover, the song, the artist and a moving progress bar.
@@ -150,6 +155,16 @@ def make_spotify_activity(user_id: str | None) -> dict:
     if user_id:
         activity["party"] = {"id": f"spotify:{user_id}"}
     return activity
+
+
+def make_playing_activity() -> dict:
+    """Build a game activity card that reads "Playing <name>"."""
+    return {
+        "type": 0,
+        "name": PLAYING_NAME,
+        "created_at": int(time.time() * 1000),
+        "flags": 0,
+    }
 
 
 def presence_payload(activities: list | None = None) -> dict:
@@ -447,6 +462,14 @@ class Presence:
         last_settings_apply = now
         asyncio.create_task(self._apply_settings())
 
+    def _activities(self) -> list:
+        items = []
+        if PLAYING_NAME:
+            items.append(make_playing_activity())
+        if self.spotify_activity:
+            items.append(self.spotify_activity)
+        return items
+
     async def _push_presence(self, ws) -> None:
         """Send the status with no activity card.
 
@@ -454,7 +477,7 @@ class Presence:
         READY, RESUMED and on renewal keeps the status attached to the session.
         The custom status is set by the settings PATCH.
         """
-        activities = [self.spotify_activity] if self.spotify_activity else []
+        activities = list(self._activities())
         await ws.send(json.dumps({"op": 3, "d": presence_payload(activities)}))
         self.last_presence_sent_at = time.monotonic()
         log.info(
@@ -471,7 +494,7 @@ class Presence:
         await asyncio.sleep(2)
         if self.ws is not ws:
             return
-        activities = [self.spotify_activity] if self.spotify_activity else []
+        activities = list(self._activities())
         summary = (
             f"gateway presence sent: status={STATUS}; activities={activity_label(activities)}; "
             f"custom status={custom_status_label()}; "
