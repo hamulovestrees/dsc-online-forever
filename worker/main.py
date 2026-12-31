@@ -16,6 +16,10 @@ Configuration (environment variables):
   DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
   DISCORD_SPOTIFY                 on | off: show "Listening to Spotify" (default: off)
   DISCORD_PLAYING                 text: show "Playing <text>"  (default: empty)
+  DISCORD_STREAMING_URL           url: show "Streaming" activity with this link
+                                  (default: empty; needs http:// or https://)
+  DISCORD_STREAMING_NAME          text: name shown on the Streaming activity
+                                  (default: watching)
   PORT                            optional: health page on this port
 """
 
@@ -53,6 +57,17 @@ IDLE_SINCE = int(time.time() * 1000)
 # Optional "Playing ..." activity card. Text is the whole name shown after
 # "Playing", for example "Roblox: 2 Player Obby".
 PLAYING_NAME = os.environ.get("DISCORD_PLAYING", "").strip()
+
+# Optional "Streaming" activity card (type 1) with a clickable link. Discord only
+# shows the watch link when the url is a supported stream url; the daemon still
+# sends it and logs what Discord answers.
+STREAMING_URL = os.environ.get("DISCORD_STREAMING_URL", "").strip()
+if STREAMING_URL and not STREAMING_URL.lower().startswith(("http://", "https://")):
+    # Discord drops the activity when the url has no scheme.
+    STREAMING_URL = ""
+STREAMING_NAME = (
+    os.environ.get("DISCORD_STREAMING_NAME", "").strip() or "watching"
+)
 
 # Optional "Listening to Spotify" activity. Real track data makes the card show
 # the cover, the song, the artist and a moving progress bar. The daemon plays
@@ -143,6 +158,8 @@ def activity_label(activities: list) -> str:
             f"[{item.get('type')}:{item.get('name')} - {item.get('details')} by "
             f"{item.get('state')}{pos}]"
         )
+        if item.get("url"):
+            parts[-1] = f"{parts[-1]} url={item['url']}"
     return ", ".join(parts)
 
 
@@ -188,6 +205,16 @@ def make_playing_activity() -> dict:
         "type": 0,
         "name": PLAYING_NAME,
         "created_at": int(time.time() * 1000),
+        "flags": 0,
+    }
+
+
+def make_streaming_activity() -> dict:
+    """Build a Streaming activity card (type 1) that carries a url."""
+    return {
+        "type": 1,
+        "name": STREAMING_NAME,
+        "url": STREAMING_URL,
         "flags": 0,
     }
 
@@ -531,6 +558,8 @@ class Presence:
 
     def _activities(self) -> list:
         items = []
+        if STREAMING_URL:
+            items.append(make_streaming_activity())
         if PLAYING_NAME:
             items.append(make_playing_activity())
         if self.spotify_activity:
