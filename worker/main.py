@@ -12,7 +12,9 @@ risk, and never commit or share the token: it is full access to the account.
 Configuration (environment variables):
   DISCORD_TOKEN                   required, the account token
   DISCORD_STATUS                  online | idle | dnd | invisible (default: invisible)
-  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji            (default: empty)
+  DISCORD_CUSTOM_STATUS_EMOJI     custom status emoji: a unicode emoji, a custom
+                                  emoji name, or name:id for a custom emoji
+                                  (default: empty)
   DISCORD_CUSTOM_STATUS_TEXT      custom status text, may be empty (default: empty)
   DISCORD_SPOTIFY                 on | off: show "Listening to Spotify" (default: off)
   DISCORD_PLAYING                 text: show "Playing <text>"  (default: empty)
@@ -46,7 +48,28 @@ TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 STATUS = (
     os.environ.get("DISCORD_STATUS", "invisible").strip().lower() or "invisible"
 )
-CUSTOM_EMOJI = os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "").strip()
+CUSTOM_EMOJI_RAW = os.environ.get("DISCORD_CUSTOM_STATUS_EMOJI", "").strip()
+
+
+def parse_custom_emoji(raw: str) -> tuple[str, str | None]:
+    """Split a custom status emoji setting into (name, emoji_id).
+
+    Accepts a unicode emoji (id None), "name", "name:id", "<:name:id>" or
+    "<a:name:id>" for a custom server emoji.
+    """
+    value = raw.strip()
+    if value.startswith("<") and value.endswith(">"):
+        inner = value[1:-1]
+        if inner.startswith(("a:", ":")):
+            value = inner.split(":", 1)[1]
+    if ":" in value:
+        name, _, emoji_id = value.partition(":")
+        if name and emoji_id.isdigit():
+            return name, emoji_id
+    return raw, None
+
+
+CUSTOM_EMOJI, CUSTOM_EMOJI_ID = parse_custom_emoji(CUSTOM_EMOJI_RAW)
 # An empty text is valid: the custom status is then the emoji alone.
 CUSTOM_TEXT = os.environ.get("DISCORD_CUSTOM_STATUS_TEXT", "").strip()
 # With no emoji and no text, there is no custom status and it is cleared.
@@ -164,9 +187,14 @@ def activity_label(activities: list) -> str:
 
 
 def custom_status_label() -> str:
-    if CUSTOM_EMOJI and CUSTOM_TEXT:
-        return f"{CUSTOM_EMOJI} ({CUSTOM_TEXT})"
-    return CUSTOM_EMOJI or CUSTOM_TEXT or "(none)"
+    emoji = (
+        f"{CUSTOM_EMOJI}:{CUSTOM_EMOJI_ID}"
+        if CUSTOM_EMOJI_ID
+        else CUSTOM_EMOJI
+    )
+    if emoji and CUSTOM_TEXT:
+        return f"{emoji} ({CUSTOM_TEXT})"
+    return emoji or CUSTOM_TEXT or "(none)"
 
 
 def make_spotify_activity(user_id: str | None, track: dict) -> dict:
@@ -263,14 +291,15 @@ def safe_report(summary: str) -> None:
 
 def read_custom(
     settings: dict,
-) -> tuple[str | None, str | None, str | None]:
+) -> tuple[str | None, str | None, str | None, str | None]:
     custom = settings.get("custom_status") or {}
     if not isinstance(custom, dict):
-        return None, None, None
+        return None, None, None, None
     text = custom.get("text") or None
     emoji = custom.get("emoji_name") or None
+    emoji_id = str(custom.get("emoji_id") or "") or None
     expires = custom.get("expires_at") or None
-    return text, emoji, expires
+    return text, emoji, emoji_id, expires
 
 
 class Presence:
@@ -608,7 +637,23 @@ class Presence:
         connections are untouched. With no custom status configured, the
         existing custom status is cleared.
         """
-        if HAS_CUSTOM:
+        if HAS_CUSTOM and CUSTOM_EMOJI_ID:
+            # A custom server emoji goes in emoji_id; the name travels with it.
+            bodies = (
+                (
+                    "custom-emoji-and-text",
+                    {
+                        "status": STATUS,
+                        "custom_status": {
+                            "text": CUSTOM_TEXT,
+                            "emoji_id": CUSTOM_EMOJI_ID,
+                            "emoji_name": CUSTOM_EMOJI,
+                            "expires_at": None,
+                        },
+                    },
+                ),
+            )
+        elif HAS_CUSTOM:
             bodies = (
                 (
                     "emoji-and-text",
@@ -697,16 +742,24 @@ class Presence:
             return
 
         read_status = settings.get("status")
-        text, emoji, expires = read_custom(settings)
+        text, emoji, emoji_id, expires = read_custom(settings)
         log.info(
             "account settings read back: status=%r text=%r emoji=%r "
-            "expires_at=%r",
+            "emoji_id=%r expires_at=%r",
             read_status,
             text,
             emoji,
+            emoji_id,
             expires,
         )
-        if HAS_CUSTOM:
+        if HAS_CUSTOM and CUSTOM_EMOJI_ID:
+            same_text = text in (CUSTOM_TEXT or None, None)
+            emoji_ok = emoji_id == CUSTOM_EMOJI_ID and emoji in (
+                CUSTOM_EMOJI,
+                None,
+            )
+            custom_ok = same_text and expires is None and emoji_ok
+        elif HAS_CUSTOM:
             emoji_only = f"{CUSTOM_EMOJI}{CUSTOM_TEXT}"
             same_text = text in (CUSTOM_TEXT or None, emoji_only)
             emoji_ok = emoji == CUSTOM_EMOJI or (
@@ -714,11 +767,17 @@ class Presence:
             )
             custom_ok = same_text and expires is None and emoji_ok
         else:
-            custom_ok = text is None and emoji is None and expires is None
+            custom_ok = (
+                text is None
+                and emoji is None
+                and emoji_id is None
+                and expires is None
+            )
         ok = read_status == STATUS and custom_ok
         summary = (
             f"PATCH HTTP {code} ({used}); status={read_status}; "
-            f"text={text if text else '(none)'}; emoji={emoji}; expires_at={expires}; "
+            f"text={text if text else '(none)'}; emoji={emoji}; "
+            f"emoji_id={emoji_id}; expires_at={expires}; "
             f"custom_match={'yes' if custom_ok else 'no'}; "
             f"match={'yes' if ok else 'no'}"
         )
