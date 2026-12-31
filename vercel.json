@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "outputDirectory": "public",
   "daemons": {
-    "presence": {
+    "presence2": {
       "root": "worker/",
       "entrypoint": "Dockerfile",
       "instances": { "iad1": 1 },
