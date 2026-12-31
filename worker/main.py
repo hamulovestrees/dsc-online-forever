@@ -55,23 +55,50 @@ IDLE_SINCE = int(time.time() * 1000)
 PLAYING_NAME = os.environ.get("DISCORD_PLAYING", "").strip()
 
 # Optional "Listening to Spotify" activity. Real track data makes the card show
-# the cover, the song, the artist and a moving progress bar.
+# the cover, the song, the artist and a moving progress bar. The daemon plays
+# these tracks in a loop, in this order, and switches when a song ends.
 SPOTIFY_ON = os.environ.get("DISCORD_SPOTIFY", "").strip().lower() in (
     "1",
     "on",
     "true",
     "yes",
 )
-SPOTIFY_TRACK = {
-    "track_id": "7jtS87sNxeaMfONiQMhDOT",
-    "title": "US",
-    "artists": "Sidhu Moose Wala",
-    "album": "Moosetape",
-    "album_id": "3mL4404mOYuYg92wACePvX",
-    "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "5cBFMoMgcAt03YL2r0tS25"],
-    "image_id": "ab67616d0000b27391beeebe0b857ca08674b41f",
-    "duration_ms": 230000,
-}
+SPOTIFY_TRACKS = [
+    {
+        "track_id": "7jtS87sNxeaMfONiQMhDOT",
+        "title": "US",
+        "artists": "Sidhu Moose Wala",
+        "album": "Moosetape",
+        "album_id": "3mL4404mOYuYg92wACePvX",
+        "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "5cBFMoMgcAt03YL2r0tS25"],
+        "image_id": "ab67616d0000b27391beeebe0b857ca08674b41f",
+        "duration_ms": 230000,
+    },
+    {
+        "track_id": "7Hl8OIUbxDOYlR2pUMGXfL",
+        "title": "Chosen",
+        "artists": "Sidhu Moose Wala, Sunny Malton",
+        "album": "Sanu Aj Kal Shisha Bada Chhed Da",
+        "album_id": "6NEY0TWgUtTrE2bjwLbzfY",
+        "artist_ids": ["4PULA4EFzYTrxYvOVlwpiQ", "2ScEhgArBEdKyU4vNHSyiY"],
+        "image_id": "ab67616d0000b273272f32a2e1ead91f7bfa7c43",
+        "duration_ms": 264019,
+    },
+    {
+        "track_id": "5dOOepMv3psX67DJAP5D6I",
+        "title": "Attach",
+        "artists": "Sidhu Moose Wala, Steel Banglez, Fredo",
+        "album": "Attach",
+        "album_id": "6DB7R2re4tUi2oak4SoLwV",
+        "artist_ids": [
+            "4PULA4EFzYTrxYvOVlwpiQ",
+            "6k970rXaWAWVfWMjqWtFNI",
+            "3rbtPd0NcvhO2AzMfzx90z",
+        ],
+        "image_id": "ab67616d0000b27363e5100d76fae3563d627f11",
+        "duration_ms": 212720,
+    },
+]
 
 # Public write-only report channel, so the settings answer can be read back
 # without runtime logs. It carries only the status strings, never the token.
@@ -125,16 +152,14 @@ def custom_status_label() -> str:
     return CUSTOM_EMOJI or CUSTOM_TEXT or "(none)"
 
 
-def make_spotify_activity(user_id: str | None) -> dict:
+def make_spotify_activity(user_id: str | None, track: dict) -> dict:
     """Build the same Listening activity a real Spotify session sends.
 
-    The position is random inside the song, so the time bar looks like someone
-    is partway through the track.
+    The song starts now and runs for its real length, so the time bar fills up
+    and the next track is sent when the song ends.
     """
-    track = SPOTIFY_TRACK
     duration = track["duration_ms"]
-    position = random.randint(20000, duration - 20000)
-    start = int(time.time() * 1000) - position
+    start = int(time.time() * 1000)
     activity = {
         "type": 2,
         "name": "Spotify",
@@ -232,6 +257,19 @@ class Presence:
         self.user_id: str | None = None
         self.last_presence_sent_at: float | None = None
         self.spotify_activity: dict | None = None
+        self.track_index = 0
+
+    def _spotify_seconds_left(self) -> float:
+        """Seconds until the current song ends (at least 5, to stay polite)."""
+        times = (self.spotify_activity or {}).get("timestamps") or {}
+        end = times.get("end")
+        if not end:
+            return 5.0
+        return max(5.0, end / 1000.0 - time.time())
+
+    def _new_spotify_activity(self) -> dict:
+        track = SPOTIFY_TRACKS[self.track_index % len(SPOTIFY_TRACKS)]
+        return make_spotify_activity(self.user_id, track)
 
     async def run_forever(self) -> None:
         backoff = 1.0
@@ -272,6 +310,9 @@ class Presence:
             self.acked = True
             self._heartbeat_task = asyncio.create_task(self._heartbeat(interval))
             refresh = asyncio.create_task(self._refresh(ws))
+            rotate = (
+                asyncio.create_task(self._rotate(ws)) if SPOTIFY_ON else None
+            )
 
             try:
                 if self.session_id:
@@ -323,6 +364,10 @@ class Presence:
                 refresh.cancel()
                 with suppress(asyncio.CancelledError):
                     await refresh
+                if rotate is not None:
+                    rotate.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await rotate
                 self.ws = None
 
     async def _heartbeat(self, interval: float) -> None:
@@ -392,8 +437,8 @@ class Presence:
                     custom_status_label(),
                 )
                 connected.set()
-                if SPOTIFY_ON:
-                    self.spotify_activity = make_spotify_activity(self.user_id)
+                if SPOTIFY_ON and not self.spotify_activity:
+                    self.spotify_activity = self._new_spotify_activity()
                 await self._push_presence(ws)
                 self._schedule_settings()
             elif event == "RESUMED":
@@ -433,8 +478,10 @@ class Presence:
             await asyncio.sleep(REFRESH_SECONDS)
             if self.ws is not ws:
                 return
-            if SPOTIFY_ON:
-                self.spotify_activity = make_spotify_activity(self.user_id)
+            if SPOTIFY_ON and (
+                not self.spotify_activity or self._spotify_seconds_left() <= 5.0
+            ):
+                self.spotify_activity = self._new_spotify_activity()
             try:
                 await self._push_presence(ws)
             except ConnectionClosed:
@@ -445,6 +492,26 @@ class Presence:
                 await self._apply_settings()
             except Exception:
                 log.exception("settings renewal failed")
+
+    async def _rotate(self, ws) -> None:
+        """Play the Spotify list in a loop: switch track when the song ends."""
+        while True:
+            # Wait until the first song has been sent (READY sets it).
+            while not self.spotify_activity:
+                await asyncio.sleep(0.5)
+                if self.ws is not ws:
+                    return
+            await asyncio.sleep(self._spotify_seconds_left())
+            if self.ws is not ws:
+                return
+            self.track_index = (self.track_index + 1) % len(SPOTIFY_TRACKS)
+            self.spotify_activity = self._new_spotify_activity()
+            try:
+                await self._push_presence(ws)
+            except ConnectionClosed:
+                return
+            except Exception:
+                log.exception("spotify track switch failed")
 
     def _schedule_settings(self) -> None:
         """Set the account status now, and again after a long gap.
@@ -478,25 +545,25 @@ class Presence:
         The custom status is set by the settings PATCH.
         """
         activities = list(self._activities())
+        label = activity_label(activities)
         await ws.send(json.dumps({"op": 3, "d": presence_payload(activities)}))
         self.last_presence_sent_at = time.monotonic()
         log.info(
             "gateway presence sent: status=%s; activities=%s; "
             "custom status=%s",
             STATUS,
-            activity_label(activities),
+            label,
             custom_status_label(),
         )
-        asyncio.create_task(self._confirm_presence(ws))
+        asyncio.create_task(self._confirm_presence(ws, label))
 
-    async def _confirm_presence(self, ws) -> None:
+    async def _confirm_presence(self, ws, label: str) -> None:
         """Report that the gateway stayed open after the presence update."""
         await asyncio.sleep(2)
         if self.ws is not ws:
             return
-        activities = list(self._activities())
         summary = (
-            f"gateway presence sent: status={STATUS}; activities={activity_label(activities)}; "
+            f"gateway presence sent: status={STATUS}; activities={label}; "
             f"custom status={custom_status_label()}; "
             f"gateway open 2s after send=yes"
         )
